@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -104,82 +107,80 @@ func clientCredentialsToken(clientID, clientSecret, scope string) (string, error
 	return result.AccessToken, nil
 }
 
-// runDeviceAuthFlow performs the OAuth2 device authorization flow and saves the token.
-func runDeviceAuthFlow() error {
+// nativeAppRedirectURI is Globus's standard redirect URI for native/CLI apps.
+// It displays the auth code to the user so they can paste it back.
+const nativeAppRedirectURI = "https://auth.globus.org/v2/web/auth-code"
+
+// runLoginFlow performs the Globus native app authorization code + PKCE flow.
+func runLoginFlow() error {
 	nativeClientID := os.Getenv("GLOBUS_PM_NATIVE_CLIENT_ID")
 	if nativeClientID == "" {
 		nativeClientID = defaultNativeClientID
 	}
 
-	// Step 1: Request device code
-	data := url.Values{
-		"client_id": {nativeClientID},
-		"scope":     {manageProjectsScope + " openid profile email"},
-	}
-	resp, err := http.PostForm(globusAuthBase+"/v2/oauth2/authorize?response_type=device_code",
-		data)
+	// Generate PKCE code verifier + challenge
+	verifier, challenge, err := pkce()
 	if err != nil {
-		return fmt.Errorf("device code request: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	var deviceResp struct {
-		DeviceCode              string `json:"device_code"`
-		UserCode                string `json:"user_code"`
-		VerificationURI         string `json:"verification_uri"`
-		VerificationURIComplete string `json:"verification_uri_complete"`
-		ExpiresIn               int    `json:"expires_in"`
-		Interval                int    `json:"interval"`
-		Error                   string `json:"error"`
-		ErrorDescription        string `json:"error_description"`
-	}
-	if err := json.Unmarshal(body, &deviceResp); err != nil {
-		return fmt.Errorf("decode device code response: %w", err)
-	}
-	if deviceResp.Error != "" {
-		return fmt.Errorf("device code error: %s — %s", deviceResp.Error, deviceResp.ErrorDescription)
+		return fmt.Errorf("generate PKCE: %w", err)
 	}
 
-	// Step 2: Prompt user
-	boldCyan.Printf("\nTo authenticate, visit:\n")
-	fmt.Printf("  %s\n", deviceResp.VerificationURIComplete)
-	fmt.Printf("\nOr go to %s and enter code: %s\n", deviceResp.VerificationURI, deviceResp.UserCode)
-	fmt.Print("\nPress Enter after authorizing...")
-	bufio.NewReader(os.Stdin).ReadString('\n')
-
-	// Step 3: Poll for token
-	interval := deviceResp.Interval
-	if interval < 5 {
-		interval = 5
+	// Build authorization URL
+	params := url.Values{
+		"client_id":             {nativeClientID},
+		"response_type":         {"code"},
+		"scope":                 {manageProjectsScope + " openid profile email"},
+		"redirect_uri":          {nativeAppRedirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
 	}
-	deadline := time.Now().Add(time.Duration(deviceResp.ExpiresIn) * time.Second)
+	authURL := globusAuthBase + "/v2/oauth2/authorize?" + params.Encode()
 
-	for time.Now().Before(deadline) {
-		tok, expiresAt, err := pollDeviceToken(nativeClientID, deviceResp.DeviceCode)
-		if err != nil {
-			if strings.Contains(err.Error(), "authorization_pending") {
-				time.Sleep(time.Duration(interval) * time.Second)
-				continue
-			}
-			return err
-		}
-		cfg.AccessToken = tok
-		cfg.ExpiresAt = expiresAt
-		if err := saveConfig(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not save config: %v\n", err)
-		}
-		fmt.Println("Authenticated successfully.")
-		return nil
+	boldCyan.Printf("\nTo authenticate, visit:\n\n")
+	fmt.Printf("  %s\n\n", authURL)
+	fmt.Print("Enter the authorization code: ")
+
+	reader := bufio.NewReader(os.Stdin)
+	code, _ := reader.ReadString('\n')
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return fmt.Errorf("no authorization code entered")
 	}
-	return fmt.Errorf("device code expired")
+
+	// Exchange code for tokens
+	tok, expiresIn, err := exchangeCode(nativeClientID, code, verifier)
+	if err != nil {
+		return fmt.Errorf("token exchange: %w", err)
+	}
+
+	cfg.AccessToken = tok
+	cfg.ExpiresAt = time.Now().Unix() + expiresIn
+	if err := saveConfig(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not save config: %v\n", err)
+	}
+	printSuccess("Authenticated successfully.")
+	return nil
 }
 
-func pollDeviceToken(clientID, deviceCode string) (token string, expiresAt int64, err error) {
+// pkce generates a random PKCE code verifier and its SHA-256 challenge.
+func pkce() (verifier, challenge string, err error) {
+	b := make([]byte, 32)
+	if _, err = rand.Read(b); err != nil {
+		return
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(b)
+	h := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(h[:])
+	return
+}
+
+// exchangeCode exchanges an authorization code for an access token.
+func exchangeCode(clientID, code, verifier string) (token string, expiresIn int64, err error) {
 	data := url.Values{
-		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
-		"device_code": {deviceCode},
-		"client_id":   {clientID},
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {nativeAppRedirectURI},
+		"client_id":     {clientID},
+		"code_verifier": {verifier},
 	}
 	resp, err := http.PostForm(globusAuthBase+"/v2/oauth2/token", data)
 	if err != nil {
@@ -194,13 +195,13 @@ func pollDeviceToken(clientID, deviceCode string) (token string, expiresAt int64
 		Error       string `json:"error"`
 		ErrorDesc   string `json:"error_description"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return "", 0, err
+	if err = json.Unmarshal(body, &result); err != nil {
+		return "", 0, fmt.Errorf("decode: %w", err)
 	}
 	if result.Error != "" {
-		return "", 0, fmt.Errorf("%s", result.Error)
+		return "", 0, fmt.Errorf("%s: %s", result.Error, result.ErrorDesc)
 	}
-	return result.AccessToken, time.Now().Unix() + result.ExpiresIn, nil
+	return result.AccessToken, result.ExpiresIn, nil
 }
 
 // loginCmd handles the `globus-pm login` command.
@@ -212,7 +213,7 @@ func loginCmd() *cobra.Command {
 			if err := loadConfig(); err != nil {
 				return err
 			}
-			return runDeviceAuthFlow()
+			return runLoginFlow()
 		},
 	}
 }
